@@ -178,7 +178,7 @@ class TimeBlock(nn.Module):
 
         return feat
 
-class SequenenceTimeEncoder(nn.Module):
+class SequenceTimeEncoder(nn.Module):
     
     def __init__(self, dim, n_heads, in_len=24, mlp_ratio=4.0, qkv_bias=True, p=0., attn_p=0.):
         super().__init__()
@@ -343,7 +343,7 @@ class Regressor(nn.Module):
     
 class Sequential_T(nn.Module):
 
-    def __init__(self, n_modalities, in_len, pred_len, d_model=64, n_head=2, TSE_layers=1, TSF_layers=1, reg_hidden=[64.32], dropout=0.2, d_hidden=None, device="cpu"):
+    def __init__(self, n_modalities, in_len, pred_len, d_model=64, n_head=2, TSE_layers=1, TSF_layers=1, reg_hidden=[64, 32], dropout=0.2, d_hidden=None, device="cpu", fusion_mode='early'):
         super().__init__()
 
         self.device = device
@@ -352,17 +352,38 @@ class Sequential_T(nn.Module):
             d_hidden = d_model*2
 
         self.time_encoder = CosSin_encoder(embed_dim=d_model, device=device)
-        self.embedding = Linear_embedding(n_modalities=n_modalities, embed_dim=d_model)
+
+        # create embedding layers based on the fusion mode chosen
+        self.fusion_mode = fusion_mode
+        self.d_model = d_model
+        if self.fusion_mode == 'early':
+            self.embedding = Linear_embedding(n_modalities=n_modalities, embed_dim=d_model)
+        elif self.fusion_mode == 'middle' or self.fusion_mode == 'advanced_middle':
+            self.embedding = nn.ModuleList([Linear_embedding(n_modalities=1,
+                                                            embed_dim=d_model) for _ in range(n_modalities)
+                                            ])
+            # self.projection = nn.Linear(in_features=d_model*n_modalities, out_features=d_model) # reproject the concatenated embedding to d_model
+            self.projection = nn.Linear(in_features=n_modalities, out_features=1) # reproject the concatenated embedding to d_model
 
         # Transformer model
-        self.timeBlocks = nn.ModuleList([SequenenceTimeEncoder(dim=d_model,
-                                                               n_heads=n_head,
-                                                               in_len=in_len,
-                                                               mlp_ratio=d_hidden//d_model,
-                                                               qkv_bias=True,
-                                                               p=dropout,
-                                                               attn_p=dropout) for _ in range(TSE_layers)
-                                                               ])
+        if self.fusion_mode == 'advanced_middle':
+            self.timeBlocks = nn.ModuleList([nn.ModuleList([SequenceTimeEncoder(dim=d_model,
+                                                    n_heads=n_head,
+                                                    in_len=in_len,
+                                                    mlp_ratio=d_hidden//d_model,
+                                                    qkv_bias=True,
+                                                    p=dropout,
+                                                    attn_p=dropout) for _ in range(TSE_layers)
+                                                    ]) for _ in range(n_modalities)])
+        else:
+            self.timeBlocks = nn.ModuleList([SequenceTimeEncoder(dim=d_model,
+                                                                n_heads=n_head,
+                                                                in_len=in_len,
+                                                                mlp_ratio=d_hidden//d_model,
+                                                                qkv_bias=True,
+                                                                p=dropout,
+                                                                attn_p=dropout) for _ in range(TSE_layers)
+                                                                ])
         
         self.predictionBlocks = nn.ModuleList([SequenceTimeForcaster(dim=d_model,
                                                                      pred_len=pred_len,
@@ -379,15 +400,37 @@ class Sequential_T(nn.Module):
 
     def forward(self, features, time, target_time):
         time_emb = self.time_encoder(time, value=0.05)
-        token_emb = self.embedding(features) # linear
-
         target_time_emb = self.time_encoder(target_time, value=0.05)
 
+        if self.fusion_mode == 'advanced_middle':
+            # Features embedding
+            modalities_emb = torch.zeros(features.shape[0], features.shape[1], 0, device=self.device)
+            for feat_idx in range(features.shape[-1]):
+                modalities_emb = torch.concat((modalities_emb, self.embedding[feat_idx](features[:,:,[feat_idx]])), dim=-1)
+
+            modalities_emb = modalities_emb.reshape(modalities_emb.shape[0], modalities_emb.shape[1], features.shape[2], modalities_emb.shape[2]//features.shape[2])
+            modalities_emb_aux = modalities_emb.clone()
+            # Time modules
+            for feat_idx in range(features.shape[-1]):
+                for timeModule in self.timeBlocks[feat_idx]:
+                    modalities_emb_aux[:,:,feat_idx] = timeModule(modalities_emb[:,:,feat_idx], time_emb)
+            # modalities_emb = modalities_emb.transpose(-2,-1)
+            token_emb = self.projection(modalities_emb_aux.transpose(-2,-1))[:,:,:,0]
+        else:
+            if self.fusion_mode == 'early':
+                token_emb = self.embedding(features) # linear
+            elif self.fusion_mode == 'middle':
+                modalities_emb = torch.zeros(features.shape[0], features.shape[1], 0, device=self.device)
+                for feat_idx in range(features.shape[-1]):
+                    modalities_emb = torch.concat((modalities_emb, self.embedding[feat_idx](features[:,:,[feat_idx]])), dim=-1)
+                modalities_emb = modalities_emb.reshape(modalities_emb.shape[0], modalities_emb.shape[1], features.shape[2], modalities_emb.shape[2]//features.shape[2]).transpose(-2,-1)
+                token_emb = self.projection(modalities_emb).squeeze(-1)
+
+            for timeModule in self.timeBlocks:
+                token_emb = timeModule(token_emb, time_emb)
+
+        # TODO check if extracted feat has correct shapes
         extracted_feat = torch.zeros(token_emb.shape[0], 0, token_emb.shape[2], device=self.device)
-
-        for timeModule in self.timeBlocks:
-            token_emb = timeModule(token_emb, time_emb)
-
         extracted_feat = torch.concat((extracted_feat, torch.unsqueeze(token_emb[:,-1],dim=1)), dim=1)
         for predModule in self.predictionBlocks:
             extracted_feat = predModule(target_time_emb, extracted_feat[:,-1])

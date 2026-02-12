@@ -43,7 +43,8 @@ class SequentialT_Lightning(pl.LightningModule):
                           d_hidden=model_info['d_hidden'],
                           reg_hidden=model_info['reg_hidden'],
                           dropout=model_info['dropout'],
-                          device=model_info['device'])
+                          device=model_info['device'],
+                          fusion_mode=model_info['fusion_mode'])
         
         if self.data_info['dataset'].lower() == 'ohio':
             self.dataset = Ohio
@@ -67,6 +68,7 @@ class SequentialT_Lightning(pl.LightningModule):
                         weights = torch.tensor([0.9877, 0.1219, 0.8904])
 
                 weights = torch.tensor([3, 1, 2]) * weights
+                # weights = torch.tensor([4, 1, 2]) * weights
 
                 current_scaler = joblib.load(scaler_name)
                 self.scaler[features] = current_scaler
@@ -120,6 +122,9 @@ class SequentialT_Lightning(pl.LightningModule):
     def training_step(self, batch, batch_idx):
         features, time, label, label_time = batch
 
+        # time = torch.zeros(time.shape).to(time.device)
+        # label_time = torch.zeros(label_time.shape).to(label_time.device)
+
         pred = self(features, time, label_time) # v2
         loss = self.loss_function(pred, label)
 
@@ -142,6 +147,9 @@ class SequentialT_Lightning(pl.LightningModule):
     def validation_step(self, batch, batch_idx):
         features, time, label, label_time = batch
 
+        # time = torch.zeros(time.shape).to(time.device)
+        # label_time = torch.zeros(label_time.shape).to(label_time.device)
+
         pred = self(features, time, label_time)
         loss = self.loss_function(pred, label)
 
@@ -161,6 +169,9 @@ class SequentialT_Lightning(pl.LightningModule):
 
     def test_step(self, batch, batch_idx):
         features, time, label, label_time = batch
+
+        # time = torch.zeros(time.shape).to(time.device)
+        # label_time = torch.zeros(label_time.shape).to(label_time.device)
         
         pred = self(features, time, label_time)
         pred = pred[:,-self.data_info['pred_len']:]
@@ -357,95 +368,103 @@ if __name__ == "__main__":
 
 
     #%% Parameters of the data and the model
+    # seeds = np.array([0,999,123,25])
+    # seeds = np.array([42,0,999,123,25])
+    # seeds = np.array([0,123,25])
+    seeds = np.array([25])
+    for seed in seeds:
+        print(seed)
+        # seed_everything(42, workers=True)
+        seed_everything(seed, workers=True)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    seed_everything(42, workers=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # ====================================================================== Arguments Parser ====================================================================== #
 
-    # ====================================================================== Arguments Parser ====================================================================== #
+        # Instantiate the parser
+        parser = argparse.ArgumentParser(description='Optional app description')
 
-    # Instantiate the parser
-    parser = argparse.ArgumentParser(description='Optional app description')
+        # Data info
+        parser.add_argument('--dataset', type=str, help='Name of the dataset - "ohio" or "diatrend"', default='ohio')
+        parser.add_argument('--features', nargs='+', help='List of features to use - for OhioT1DM: = ["glucose_level", "dose", "carbs", "gsr", "basal"], for DiaTrend: ["cgm", "bolus iob", "carb absoption curv", "insulin carb ratio", "basal iob"]', default=['glucose_level'])
+        parser.add_argument('--dataset_root', type=str, help='Folder containing the dataset',  default='./Dataset/ohio_30/')
+        parser.add_argument('--in_len', type=int, help='Lenght of the observed sequence', default=24)
+        parser.add_argument('--pred_len', type=int, help='Lenght of the prediction', default=6)
+        parser.add_argument('--scaler', type=str, help='Type of scaler - None, "minmax", or "standard"', default='minmax')
+        parser.add_argument('--transforms', type=bool, help='Data augmentation', default=False)
 
-    # Data info
-    parser.add_argument('--dataset', type=str, help='Name of the dataset - "ohio" or "diatrend"', default='ohio')
-    parser.add_argument('--features', type=list, help='List of features to use - for OhioT1DM: = ["glucose_level", "dose", "carbs", "gsr", "basal"], for DiaTrend: ["cgm", "bolus iob", "carb absoption curv", "insulin carb ratio", "basal iob"]', default=['glucose_level'])
-    parser.add_argument('--dataset_root', type=str, help='Folder containing the dataset',  default='./Dataset/ohio_30/')
-    parser.add_argument('--in_len', type=int, help='Lenght of the observed sequence', default=24)
-    parser.add_argument('--pred_len', type=int, help='Lenght of the prediction', default=6)
-    parser.add_argument('--scaler', type=str, help='Type of scaler - None, "minmax", or "standard"', default='minmax')
-    parser.add_argument('--transforms', type=bool, help='Data augmentation', default=False)
+        # Model
+        parser.add_argument('--d_model', type=int, help='Embedding dimension of the model', default=64)
+        parser.add_argument('--TSE_layers', type=int, help='Number of layers for the Sequence Time Encoder', default=1)
+        parser.add_argument('--TSF_layers', type=int, help='Number of layers for the Sequence Time Forecaster', default=1)
+        parser.add_argument('--n_head', type=int, help='Number of the heads of the transformer', default=2)
+        parser.add_argument('--dropout', type=float, help='Dropout', default=0.2)
+        parser.add_argument('--reg_hidden', type=list, help='Structure of the Regressor', default=[64, 32])
+        parser.add_argument('--fusion_mode', type=str, help='Fusion modality = ["early", "middle"]', default="early")
+        
+        # Training
+        parser.add_argument('--epochs', type=int, help='Number of eochs', default=2000)
+        parser.add_argument('--learning_rate', type=float, help='Learning rate', default=0.0001)
+        parser.add_argument('--test', type=bool, help='Train or test', default=False)
+        parser.add_argument('--checkpoint', type=str, help='Checkpoint to test', default="")
+        parser.add_argument('--batch_size', type=int, help='Batch size', default=1)
 
-    # Model
-    parser.add_argument('--d_model', type=int, help='Embedding dimension of the model', default=64)
-    parser.add_argument('--TSE_layers', type=int, help='Number of layers for the Sequence Time Encoder', default=1)
-    parser.add_argument('--TSF_layers', type=int, help='Number of layers for the Sequence Time Forecaster', default=1)
-    parser.add_argument('--n_head', type=int, help='Number of the heads of the transformer', default=2)
-    parser.add_argument('--dropout', type=float, help='Dropout', default=0.2)
-    parser.add_argument('--reg_hidden', type=list, help='Structure of the Regressor', default=[64, 32])
-    
-    # Training
-    parser.add_argument('--epochs', type=int, help='Number of eochs', default=2000)
-    parser.add_argument('--learning_rate', type=float, help='Learning rate', default=0.0001)
-    parser.add_argument('--test', type=bool, help='Train or test', default=False)
-    parser.add_argument('--checkpoint', type=str, help='Checkpoint to test', default="")
-    parser.add_argument('--batch_size', type=int, help='Batch size', default=1)
+        # Model and training info
 
-    # Model and training info
+        args = parser.parse_args()
 
-    args = parser.parse_args()
+        dataset_info = {'dataset' : args.dataset,
+                        'dataset_root' : args.dataset_root,
+                        'features' : args.features,
+                        'in_len' : args.in_len,
+                        'pred_len' : args.pred_len,
+                        'scaler' : args.scaler,
+                        'transforms': args.transforms}
+        
+        model_info = {'n_modalities': len(args.features),
+                    'TSE_layers': args.TSE_layers,
+                    'TSF_layers': args.TSF_layers,
+                    'd_model': args.d_model,
+                    'n_head': args.n_head,
+                    'd_hidden': args.d_model*2,
+                    'dropout': args.dropout,
+                    'reg_hidden': args.reg_hidden,
+                    'device':device,
+                    'fusion_mode':args.fusion_mode}
+        
+        run_info = {'test' : args.test,
+                    'learning_rate' : args.learning_rate,
+                    'epochs' : args.epochs,
+                    'batch_size': args.batch_size,
+                    'checkpoint' : args.checkpoint}
 
-    dataset_info = {'dataset' : args.dataset,
-                    'dataset_root' : args.dataset_root,
-                    'features' : args.features,
-                    'in_len' : args.in_len,
-                    'pred_len' : args.pred_len,
-                    'scaler' : args.scaler,
-                    'transforms': args.transforms}
-    
-    model_info = {'n_modalities': len(args.features),
-                  'TSE_layers': args.TSE_layers,
-                  'TSF_layers': args.TSF_layers,
-                  'd_model': args.d_model,
-                  'n_head': args.n_head,
-                  'd_hidden': args.d_model*2,
-                  'dropout': args.dropout,
-                  'reg_hidden': args.reg_hidden,
-                  'device':device}
-    
-    run_info = {'test' : args.test,
-                'learning_rate' : args.learning_rate,
-                'epochs' : args.epochs,
-                'batch_size': args.batch_size,
-                'checkpoint' : args.checkpoint}
+        test = run_info['test']
+        checkpoint = run_info['checkpoint']
 
-    test = run_info['test']
-    checkpoint = run_info['checkpoint']
+        # ============================================================================================================================================================== #
+        
+        #%% Training and Test
 
-    # ============================================================================================================================================================== #
-    
-    #%% Training and Test
+        plModel = SequentialT_Lightning(data_info = dataset_info,
+                                        model_info = model_info,
+                                        run_info = run_info)
 
-    plModel = SequentialT_Lightning(data_info = dataset_info,
-                                    model_info = model_info,
-                                    run_info = run_info)
+        callbacks = [
+                RichProgressBar(),
+                ModelCheckpoint(monitor='validation_metric/rmse',
+                                mode='min',
+                                save_top_k=1,
+                                save_last=True,
+                                filename='best_rmse'), # True
+                LearningRateMonitor(logging_interval='epoch'),
+                EarlyStopping(monitor="validation_loss/rmse/", mode="min", patience=150)
+                ]
+        
+        if not(test):
+            plTrainer = pl.Trainer(max_epochs=run_info['epochs'], deterministic=True, num_sanity_val_steps=0, callbacks=callbacks)
 
-    callbacks = [
-            RichProgressBar(),
-            ModelCheckpoint(monitor='validation_metric/rmse',
-                            mode='min',
-                            save_top_k=1,
-                            save_last=True,
-                            filename='best_rmse'), # True
-            LearningRateMonitor(logging_interval='epoch'),
-            EarlyStopping(monitor="validation_loss/rmse/", mode="min", patience=150)
-            ]
-    
-    if not(test):
-        plTrainer = pl.Trainer(max_epochs=run_info['epochs'], deterministic=True, num_sanity_val_steps=0, callbacks=callbacks)
+            plTrainer.fit(plModel)
+            plTrainer.test(plModel, ckpt_path='./lightning_logs/version_' + str(plTrainer.logger.version) + '/checkpoints/best_rmse.ckpt')
 
-        plTrainer.fit(plModel)
-        plTrainer.test(plModel, ckpt_path='./lightning_logs/version_' + str(plTrainer.logger.version) + '/checkpoints/best_rmse.ckpt')
-
-    else:
-        plTrainer = pl.Trainer(max_epochs=1000, deterministic=True, num_sanity_val_steps=0, callbacks=callbacks)
-        plTrainer.test(plModel, ckpt_path=checkpoint)
+        else:
+            plTrainer = pl.Trainer(max_epochs=1000, deterministic=True, num_sanity_val_steps=0, callbacks=callbacks)
+            plTrainer.test(plModel, ckpt_path=checkpoint)
